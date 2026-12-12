@@ -146,6 +146,7 @@ goodbyedpi.exe -9 --doh --dns-verb                # print every resolved name
 How it works:
 
 * Outgoing plain DNS queries (UDP port 53, any server) are captured and sent as RFC 8484 POST requests; the answer is injected back as if the original DNS server sent it. Browsers, games and Windows itself keep using their usual DNS settings.
+* DNS over TCP port 53 is covered too: Chrome's built-in resolver asks over TCP, and every client retries over TCP after a truncated answer. Those connections are reflected to a local listener inside the engine, which answers them the same way. Windows Firewall must let `goodbyedpi.exe` accept incoming TCP; the panel adds the rule *GoodbyeDPI DNS over TCP* (removed on uninstall). Without it, TCP queries time out and the client falls back to UDP or fails.
 * DoH servers are reached by IP address (`https://1.1.1.1/dns-query`): no DNS lookup is needed for the DoH server itself and the TLS handshake carries no SNI to block. A URL with a host name works too; that name is resolved through the other servers in the list.
 * Servers are checked at startup. Working servers are used first, with automatic failover to the next one. If no server is reachable, DNS is left untouched and GoodbyeDPI keeps running.
 * Answers are cached for their TTL (5 minutes at most), and identical queries arriving at the same time share one HTTPS request.

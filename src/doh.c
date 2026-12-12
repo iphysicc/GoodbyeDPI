@@ -6,7 +6,9 @@
  * This module captures every outgoing plain DNS query (UDP port 53) with
  * its own WinDivert handle, sends it over HTTPS (RFC 8484) with WinHTTP and
  * injects the answer back as if it came from the DNS server the system
- * asked. Applications and Windows settings need no change.
+ * asked. Queries over TCP port 53 are answered the same way through a
+ * local listener (see "DNS over TCP"). Applications and Windows settings
+ * need no change.
  *
  * Nothing extra to install: WinHTTP and Schannel ship with Windows.
  *
@@ -794,6 +796,41 @@ static void pass_through(doh_job_t *job) {
     WinDivertSend(divert, job->packet, job->len, NULL, &job->addr);
 }
 
+/* Answers one DNS query from the cache or over DoH. Returns 1 with the answer,
+ * 0 when the query must go to the original DNS server (local name, or every
+ * DoH server failed). */
+static int resolve_query(char *query, DWORD qlen, const char *qname,
+                         char *answer, DWORD cap, DWORD *alen)
+{
+    int used = -1, have_key;
+    doh_key_t key;
+    ULONGLONG t0 = GetTickCount64();
+
+    if (name_is_local(qname)) {
+        if (doh_verbose)
+            printf("DoH: %s -> local, sent to the original DNS server\n", qname);
+        return 0;
+    }
+    have_key = make_key((unsigned char *)query, qlen, &key);
+    if (have_key && cache_get(&key, query, answer, alen)) {
+        if (doh_verbose)
+            printf("DoH: %s -> cache, %llu ms\n", qname, GetTickCount64() - t0);
+        return 1;
+    }
+    if (doh_resolve(query, qlen, qname, answer, cap, alen, &used)) {
+        if (have_key)
+            cache_put(&key, answer, *alen);
+        if (doh_verbose)
+            printf("DoH: %s -> %s, %llu ms\n", qname, providers[used].url,
+                   GetTickCount64() - t0);
+        return 1;
+    }
+    if (have_key)
+        cache_put(&key, NULL, 0);
+    printf("DoH: no server answered for %s, falling back to plain DNS\n", qname);
+    return 0;
+}
+
 static DWORD WINAPI doh_worker(LPVOID arg) {
     doh_job_t *job = arg;
     PWINDIVERT_IPHDR ip = NULL;
@@ -804,54 +841,22 @@ static DWORD WINAPI doh_worker(LPVOID arg) {
     char qname[256];
     char *answer = NULL;
     DWORD alen = 0;
-    int used = -1, have_key;
-    doh_key_t key;
-    ULONGLONG t0;
 
     if (!WinDivertHelperParsePacket(job->packet, job->len, &ip, &ip6, NULL, NULL, NULL,
                                     NULL, &udp, &data, &dlen, NULL, NULL) ||
         !udp || !data || (!ip && !ip6) ||
         !dns_read_qname(data, dlen, qname, sizeof(qname)) ||
-        (((unsigned char *)data)[2] & 0x80))       /* QR set: not a query */
+        (((unsigned char *)data)[2] & 0x80) ||     /* QR set: not a query */
+        !(answer = malloc(DOH_MAX_ANSWER)))
     {
         pass_through(job);
         goto done;
     }
 
-    if (name_is_local(qname)) {
-        if (doh_verbose)
-            printf("DoH: %s -> local, sent to the original DNS server\n", qname);
-        pass_through(job);
-        goto done;
-    }
-
-    answer = malloc(DOH_MAX_ANSWER);
-    if (!answer) {
-        pass_through(job);
-        goto done;
-    }
-
-    t0 = GetTickCount64();
-    have_key = make_key(data, dlen, &key);
-    if (have_key && cache_get(&key, data, answer, &alen)) {
+    if (resolve_query(data, dlen, qname, answer, DOH_MAX_ANSWER, &alen))
         inject_answer(job, ip, ip6, udp, answer, alen);
-        if (doh_verbose)
-            printf("DoH: %s -> cache, %llu ms\n", qname, GetTickCount64() - t0);
-    }
-    else if (doh_resolve(data, dlen, qname, answer, DOH_MAX_ANSWER, &alen, &used)) {
-        if (have_key)
-            cache_put(&key, answer, alen);
-        inject_answer(job, ip, ip6, udp, answer, alen);
-        if (doh_verbose)
-            printf("DoH: %s -> %s, %llu ms\n", qname, providers[used].url,
-                   GetTickCount64() - t0);
-    }
-    else {
-        if (have_key)
-            cache_put(&key, NULL, 0);
-        printf("DoH: no server answered for %s, falling back to plain DNS\n", qname);
+    else
         pass_through(job);
-    }
 
 done:
     free(answer);
@@ -884,6 +889,387 @@ static DWORD WINAPI doh_recv_thread(LPVOID arg __attribute__((unused))) {
             free(job);
         }
     }
+}
+
+/* ---------- DNS over TCP ----------
+ *
+ * Resolvers also ask over TCP port 53: Chrome's built-in resolver does it for
+ * ordinary lookups, and every client retries over TCP after a truncated
+ * answer. Left alone, those queries reach the (poisoned) plain DNS server.
+ *
+ * They are reflected to a local listener, the way WinDivert's streamdump
+ * sample does it: an outgoing packet A:p -> D:53 is injected back as the
+ * incoming D:p -> A:proxy, and the listener's replies A:proxy -> D:p are
+ * injected as D:53 -> A:p. The client sees a normal TCP DNS server at D, the
+ * Windows TCP stack does all the TCP work, and the listener learns D from the
+ * peer address. Only connections whose SYN went through the reflection are
+ * accepted, so nothing on the network can use the listener directly.
+ */
+
+#define DOH_TCP_FILTER_FMT "outbound and !loopback and !impostor and tcp and " \
+                           "(tcp.DstPort == 53 or tcp.SrcPort == %u)"
+#define DOH_TCP_FLOWS      512
+#define DOH_TCP_FLOW_MS    30000  /* SYN reflected -> accept() */
+#define DOH_TCP_IDLE_MS    10000  /* RFC 7766 idle timeout */
+#define DOH_TCP_MAX_MSG    65535
+#define DOH_PLAIN_TIMEOUT  4000
+
+typedef struct {
+    ULONGLONG seen;               /* 0: free */
+    unsigned char addr[16];       /* DNS server, IPv4 as IPv4-mapped IPv6 */
+    uint16_t port;                /* client port, network order */
+} doh_flow_t;
+
+typedef struct {
+    SOCKET s;
+    struct sockaddr_storage peer; /* the original DNS server D, client port */
+} doh_tcp_job_t;
+
+static doh_flow_t flows[DOH_TCP_FLOWS];
+static SRWLOCK flow_lock = SRWLOCK_INIT;
+static HANDLE divert_tcp = NULL;
+static SOCKET listener = INVALID_SOCKET;
+static uint16_t proxy_port = 0;   /* host order */
+
+static void addr_to_mapped(const PWINDIVERT_IPHDR ip, const PWINDIVERT_IPV6HDR ip6,
+                           unsigned char out[16])
+{
+    if (ip) {
+        memset(out, 0, 10);
+        out[10] = out[11] = 0xFF;
+        memcpy(out + 12, &ip->DstAddr, 4);
+    }
+    else
+        memcpy(out, ip6->DstAddr, 16);
+}
+
+static int sockaddr_to_mapped(const struct sockaddr_storage *sa, unsigned char out[16],
+                              uint16_t *port)
+{
+    if (sa->ss_family == AF_INET) {
+        const struct sockaddr_in *a = (const struct sockaddr_in *)sa;
+        memset(out, 0, 10);
+        out[10] = out[11] = 0xFF;
+        memcpy(out + 12, &a->sin_addr, 4);
+        *port = a->sin_port;
+        return 1;
+    }
+    if (sa->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)sa;
+        memcpy(out, &a->sin6_addr, 16);
+        *port = a->sin6_port;
+        return 1;
+    }
+    return 0;
+}
+
+static void flow_add(const unsigned char addr[16], uint16_t port) {
+    ULONGLONG now = GetTickCount64();
+    int slot = -1;
+
+    AcquireSRWLockExclusive(&flow_lock);
+    for (int i = 0; i < DOH_TCP_FLOWS; i++) {
+        doh_flow_t *f = &flows[i];
+        if (f->seen && f->port == port && memcmp(f->addr, addr, 16) == 0) {
+            slot = i;                /* SYN retransmission */
+            break;
+        }
+        if (slot < 0 && (!f->seen || now - f->seen > DOH_TCP_FLOW_MS))
+            slot = i;
+    }
+    if (slot >= 0) {
+        flows[slot].seen = now;
+        memcpy(flows[slot].addr, addr, 16);
+        flows[slot].port = port;
+    }
+    ReleaseSRWLockExclusive(&flow_lock);
+}
+
+static int flow_take(const struct sockaddr_storage *peer) {
+    unsigned char addr[16];
+    uint16_t port;
+    ULONGLONG now = GetTickCount64();
+    int found = 0;
+
+    if (!sockaddr_to_mapped(peer, addr, &port))
+        return 0;
+    AcquireSRWLockExclusive(&flow_lock);
+    for (int i = 0; i < DOH_TCP_FLOWS; i++) {
+        doh_flow_t *f = &flows[i];
+        if (f->seen && now - f->seen <= DOH_TCP_FLOW_MS &&
+            f->port == port && memcmp(f->addr, addr, 16) == 0)
+        {
+            f->seen = 0;
+            found = 1;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&flow_lock);
+    return found;
+}
+
+static DWORD WINAPI doh_tcp_reflect_thread(LPVOID arg __attribute__((unused))) {
+    char packet[MAX_PACKET_SIZE];
+    UINT len;
+    WINDIVERT_ADDRESS addr;
+
+    for (;;) {
+        PWINDIVERT_IPHDR ip = NULL;
+        PWINDIVERT_IPV6HDR ip6 = NULL;
+        PWINDIVERT_TCPHDR tcp = NULL;
+
+        if (!WinDivertRecv(divert_tcp, packet, sizeof(packet), &len, &addr)) {
+            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER)
+                continue;
+            return 0;                /* handle closed: GoodbyeDPI is exiting */
+        }
+        if (!WinDivertHelperParsePacket(packet, len, &ip, &ip6, NULL, NULL, NULL,
+                                        &tcp, NULL, NULL, NULL, NULL, NULL) ||
+            !tcp || (!ip && !ip6))
+        {
+            WinDivertSend(divert_tcp, packet, len, NULL, &addr);
+            continue;
+        }
+
+        if (tcp->DstPort == htons(53)) {         /* client -> DNS server */
+            if (tcp->Syn && !tcp->Ack) {
+                unsigned char d[16];
+                addr_to_mapped(ip, ip6, d);
+                flow_add(d, tcp->SrcPort);
+            }
+            tcp->DstPort = htons(proxy_port);
+        }
+        else {                                   /* listener -> client */
+            tcp->SrcPort = htons(53);
+        }
+
+        if (ip) {
+            UINT32 t = ip->DstAddr;
+            ip->DstAddr = ip->SrcAddr;
+            ip->SrcAddr = t;
+        }
+        else {
+            UINT32 t[4];
+            memcpy(t, ip6->DstAddr, sizeof(t));
+            memcpy(ip6->DstAddr, ip6->SrcAddr, sizeof(t));
+            memcpy(ip6->SrcAddr, t, sizeof(t));
+        }
+        addr.Outbound = 0;
+        WinDivertHelperCalcChecksums(packet, len, &addr, 0);
+        if (!WinDivertSend(divert_tcp, packet, len, NULL, &addr) && doh_verbose)
+            printf("DoH: can't reflect a TCP DNS packet (error %lu)\n", GetLastError());
+    }
+}
+
+static int recv_all(SOCKET s, char *buf, int n) {
+    while (n > 0) {
+        int r = recv(s, buf, n, 0);
+        if (r <= 0)
+            return 0;
+        buf += r;
+        n -= r;
+    }
+    return 1;
+}
+
+static int send_all(SOCKET s, const char *buf, int n) {
+    while (n > 0) {
+        int r = send(s, buf, n, 0);
+        if (r <= 0)
+            return 0;
+        buf += r;
+        n -= r;
+    }
+    return 1;
+}
+
+/* Plain DNS to the original server over UDP, for local names and when every
+ * DoH server failed. Not over TCP: that would be reflected back to us. The
+ * UDP query passes the UDP handler, which lets exactly these through. */
+static int plain_query(const struct sockaddr_storage *server, const char *query, DWORD qlen,
+                       char *answer, DWORD cap, DWORD *alen)
+{
+    struct sockaddr_storage to = *server;
+    int tolen, r, ok = 0;
+    DWORD timeout = DOH_PLAIN_TIMEOUT;
+    SOCKET s;
+    ULONGLONG deadline = GetTickCount64() + DOH_PLAIN_TIMEOUT;
+
+    if (to.ss_family == AF_INET) {
+        ((struct sockaddr_in *)&to)->sin_port = htons(53);
+        tolen = sizeof(struct sockaddr_in);
+    }
+    else {
+        ((struct sockaddr_in6 *)&to)->sin6_port = htons(53);
+        tolen = sizeof(struct sockaddr_in6);
+    }
+    s = socket(to.ss_family, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET)
+        return 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
+    if (connect(s, (struct sockaddr *)&to, tolen) == 0 &&
+        send(s, query, (int)qlen, 0) == (int)qlen)
+    {
+        while (GetTickCount64() < deadline) {
+            r = recv(s, answer, (int)cap, 0);
+            if (r <= 0)
+                break;
+            if (r >= 12 && memcmp(answer, query, 2) == 0) {
+                *alen = (DWORD)r;
+                ok = 1;
+                break;
+            }
+        }
+    }
+    closesocket(s);
+    return ok;
+}
+
+static DWORD WINAPI doh_tcp_worker(LPVOID arg) {
+    doh_tcp_job_t *job = arg;
+    char *query = malloc(DOH_TCP_MAX_MSG);
+    char *answer = malloc(DOH_TCP_MAX_MSG);
+    DWORD timeout = DOH_TCP_IDLE_MS;
+
+    setsockopt(job->s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof(timeout));
+    setsockopt(job->s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&timeout, sizeof(timeout));
+
+    /* RFC 7766: a connection may carry several queries, one after another. */
+    while (query && answer) {
+        unsigned char lb[2];
+        char qname[256];
+        DWORD qlen, alen = 0;
+        int ok;
+
+        if (!recv_all(job->s, (char *)lb, 2))
+            break;
+        qlen = ((DWORD)lb[0] << 8) | lb[1];
+        if (qlen < 12 || !recv_all(job->s, query, (int)qlen))
+            break;
+
+        if (dns_read_qname((unsigned char *)query, qlen, qname, sizeof(qname)) &&
+            !(query[2] & 0x80))
+            ok = resolve_query(query, qlen, qname, answer, DOH_TCP_MAX_MSG, &alen);
+        else
+            ok = 0;
+        if (!ok && !plain_query(&job->peer, query, qlen, answer, DOH_TCP_MAX_MSG, &alen))
+            break;
+
+        lb[0] = (unsigned char)(alen >> 8);
+        lb[1] = (unsigned char)alen;
+        if (!send_all(job->s, (char *)lb, 2) || !send_all(job->s, answer, (int)alen))
+            break;
+    }
+
+    shutdown(job->s, SD_BOTH);
+    closesocket(job->s);
+    free(query);
+    free(answer);
+    free(job);
+    return 0;
+}
+
+static DWORD WINAPI doh_tcp_accept_thread(LPVOID arg __attribute__((unused))) {
+    for (;;) {
+        doh_tcp_job_t *job;
+        struct sockaddr_storage peer;
+        int plen = sizeof(peer);
+        SOCKET s = accept(listener, (struct sockaddr *)&peer, &plen);
+
+        if (s == INVALID_SOCKET) {
+            int err = WSAGetLastError();
+            if (err == WSAENOTSOCK || err == WSAEINVAL || err == WSANOTINITIALISED)
+                return 0;
+            Sleep(50);
+            continue;
+        }
+        /* A v4 client on the dual-stack socket shows up as ::ffff:a.b.c.d;
+         * plain_query needs a real IPv4 address for it. */
+        if (peer.ss_family == AF_INET6 &&
+            IN6_IS_ADDR_V4MAPPED(&((struct sockaddr_in6 *)&peer)->sin6_addr))
+        {
+            struct sockaddr_in6 a6 = *(struct sockaddr_in6 *)&peer;
+            struct sockaddr_in *a4 = (struct sockaddr_in *)&peer;
+            memset(&peer, 0, sizeof(peer));
+            a4->sin_family = AF_INET;
+            a4->sin_port = a6.sin6_port;
+            memcpy(&a4->sin_addr, &a6.sin6_addr.s6_addr[12], 4);
+        }
+        if (!flow_take(&peer) || !(job = malloc(sizeof(*job)))) {
+            closesocket(s);
+            continue;
+        }
+        job->s = s;
+        job->peer = peer;
+        if (!QueueUserWorkItem(doh_tcp_worker, job, WT_EXECUTELONGFUNCTION)) {
+            closesocket(s);
+            free(job);
+        }
+    }
+}
+
+/* Returns 1 when TCP DNS is covered, 0 when only UDP is (with a message). */
+static int tcp_start(void) {
+    WSADATA wsa;
+    struct sockaddr_storage a;
+    int alen;
+    char filter[256];
+    BOOL on = TRUE;
+    DWORD off = 0;
+
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+        goto fail;
+
+    memset(&a, 0, sizeof(a));
+    listener = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    if (listener != INVALID_SOCKET &&
+        setsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof(off)) == 0)
+    {
+        ((struct sockaddr_in6 *)&a)->sin6_family = AF_INET6;
+        ((struct sockaddr_in6 *)&a)->sin6_addr = in6addr_any;
+        alen = sizeof(struct sockaddr_in6);
+    }
+    else {                           /* IPv6 is turned off on this machine */
+        if (listener != INVALID_SOCKET)
+            closesocket(listener);
+        listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET)
+            goto fail;
+        ((struct sockaddr_in *)&a)->sin_family = AF_INET;
+        alen = sizeof(struct sockaddr_in);
+    }
+    setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&on, sizeof(on));
+    if (bind(listener, (struct sockaddr *)&a, alen) != 0 ||
+        listen(listener, SOMAXCONN) != 0 ||
+        getsockname(listener, (struct sockaddr *)&a, &alen) != 0)
+        goto fail;
+    proxy_port = ntohs(a.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&a)->sin6_port
+                                               : ((struct sockaddr_in *)&a)->sin_port);
+
+    snprintf(filter, sizeof(filter), DOH_TCP_FILTER_FMT, proxy_port);
+    divert_tcp = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, 0, 0);
+    if (divert_tcp == INVALID_HANDLE_VALUE) {
+        divert_tcp = NULL;
+        goto fail;
+    }
+    WinDivertSetParam(divert_tcp, WINDIVERT_PARAM_QUEUE_LENGTH, 4096);
+    if (!CreateThread(NULL, 0, doh_tcp_accept_thread, NULL, 0, NULL) ||
+        !CreateThread(NULL, 0, doh_tcp_reflect_thread, NULL, 0, NULL))
+        goto fail;
+    return 1;
+
+fail:
+    printf("DoH: DNS over TCP is not covered (error %lu); TCP queries go to the "
+           "original DNS server\n", GetLastError());
+    if (divert_tcp) {
+        WinDivertClose(divert_tcp);
+        divert_tcp = NULL;
+    }
+    if (listener != INVALID_SOCKET) {
+        closesocket(listener);
+        listener = INVALID_SOCKET;
+    }
+    return 0;
 }
 
 /* ---------- startup ---------- */
@@ -1000,12 +1386,13 @@ static int self_test(void) {
     return working;
 }
 
-int doh_start(const char *list, int verbose, HANDLE *handle) {
+int doh_start(const char *list, int verbose, HANDLE *handle, HANDLE *tcp_handle) {
     DWORD opt;
     int i, has_ip = 0;
 
     doh_verbose = verbose;
     *handle = NULL;
+    *tcp_handle = NULL;
 
     if (!parse_providers(list))
         return -1;
@@ -1067,6 +1454,8 @@ int doh_start(const char *list, int verbose, HANDLE *handle) {
         return -1;
     }
 
+    if (tcp_start())
+        *tcp_handle = divert_tcp;
     *handle = divert;
     return 1;
 }

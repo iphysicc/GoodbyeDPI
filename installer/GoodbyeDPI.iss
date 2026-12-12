@@ -65,6 +65,7 @@ Filename: "{sys}\timeout.exe"; Parameters: "/t 2 /nobreak"; Flags: runhidden wai
 Filename: "{sys}\sc.exe"; Parameters: "delete GoodbyeDPI"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteService"
 Filename: "{sys}\sc.exe"; Parameters: "stop WinDivert"; Flags: runhidden waituntilterminated; RunOnceId: "StopDriver"
 Filename: "{sys}\ipconfig.exe"; Parameters: "/flushdns"; Flags: runhidden waituntilterminated; RunOnceId: "FlushDns"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""GoodbyeDPI DNS over TCP"""; Flags: runhidden waituntilterminated; RunOnceId: "DeleteFirewallRule"
 
 [UninstallDelete]
 Type: files; Name: "{app}\goodbyedpi.log"

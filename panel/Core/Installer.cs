@@ -194,7 +194,27 @@ namespace GoodbyeDPI.Panel.Core
             Sc($"description {ServiceName} \"DPI engellerini aşar, DNS sorgularını HTTPS üzerinden çözer.\"");
             // restart by itself if it ever crashes
             Sc($"failure {ServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000");
+            AllowDnsOverTcp();
         }
+
+        public const string FirewallRule = "GoodbyeDPI DNS over TCP";
+
+        /// <summary>
+        /// The engine answers DNS over TCP (Chrome asks that way) through a local listener
+        /// that receives the reflected connections as incoming ones. Windows Firewall
+        /// blocks those on Public networks unless the engine is allowed in. The engine
+        /// accepts only connections it reflected itself, so the rule opens nothing else.
+        /// </summary>
+        static void AllowDnsOverTcp()
+        {
+            if (Run("netsh.exe", $"advfirewall firewall show rule name=\"{FirewallRule}\"", 10000, out _) == 0)
+                return;
+            Run("netsh.exe", $"advfirewall firewall add rule name=\"{FirewallRule}\" dir=in action=allow " +
+                $"protocol=TCP program=\"{EngineExe}\" profile=any", 10000, out _);
+        }
+
+        static void RemoveFirewallRule() =>
+            Run("netsh.exe", $"advfirewall firewall delete rule name=\"{FirewallRule}\"", 10000, out _);
 
         public static void Start()
         {
@@ -327,6 +347,7 @@ namespace GoodbyeDPI.Panel.Core
             try { Startup.Disable(); } catch { }
             Sc($"delete {ServiceName}");
             Sc("stop " + DriverService);
+            RemoveFirewallRule();
             try { File.Delete(Shortcut); } catch { }
             try { Registry.LocalMachine.DeleteSubKeyTree(SettingsKey, false); } catch { }
 

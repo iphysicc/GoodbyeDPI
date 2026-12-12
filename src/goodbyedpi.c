@@ -29,7 +29,7 @@ WINSOCK_API_LINKAGE INT WSAAPI inet_pton(INT Family, LPCSTR pStringBuf, PVOID pA
 
 #define die() do { sleep(20); exit(EXIT_FAILURE); } while (0)
 
-#define MAX_FILTERS 5
+#define MAX_FILTERS 6
 
 /* Split point used by --frag-by-sni when the SNI is not in the segment: inside the
  * ClientHello random, past the TLS record and handshake headers. */
@@ -628,7 +628,7 @@ int main(int argc, char *argv[]) {
         do_native_frag = 0, do_reverse_frag = 0,
         do_doh = 0;
     char *doh_providers = NULL;
-    HANDLE doh_filter = NULL;
+    HANDLE doh_filter = NULL, doh_tcp_filter = NULL;
     unsigned int http_fragment_size = 0;
     unsigned int https_fragment_size = 0;
     unsigned int current_fragment_size = 0;
@@ -1194,14 +1194,17 @@ int main(int argc, char *argv[]) {
      * the packet loop below starts reading them.
      */
     if (do_doh) {
-        int doh_state = doh_start(doh_providers, do_dns_verb, &doh_filter);
+        int doh_state = doh_start(doh_providers, do_dns_verb, &doh_filter, &doh_tcp_filter);
         if (doh_state < 0)
             die();
         if (doh_state > 0) {
             filters[filter_num++] = doh_filter;
+            if (doh_tcp_filter)
+                filters[filter_num++] = doh_tcp_filter;
             /* drop answers cached before, they may be poisoned */
             flush_dns_cache();
-            printf("DNS-over-HTTPS resolver is running.\n");
+            printf("DNS-over-HTTPS resolver is running (%s).\n",
+                   doh_tcp_filter ? "UDP and TCP" : "UDP only");
         }
     }
 

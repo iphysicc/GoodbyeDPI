@@ -12,12 +12,14 @@
  *            NULL means DOH_DEFAULT_PROVIDERS.
  * verbose:   print one line per resolved query.
  * handle:    receives the WinDivert handle (so the caller can close it).
+ * tcp_handle: receives the WinDivert handle for DNS over TCP, or NULL when
+ *            only UDP is covered.
  *
  * Returns  1 when the resolver is running,
  *          0 when no DoH server is reachable (plain DNS stays untouched),
  *         -1 on a fatal error (bad arguments, WinDivert failure).
  */
-int doh_start(const char *providers, int verbose, HANDLE *handle);
+int doh_start(const char *providers, int verbose, HANDLE *handle, HANDLE *tcp_handle);
 
 void doh_print_help(void);
 
