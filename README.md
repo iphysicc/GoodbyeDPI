@@ -9,6 +9,7 @@ Orijinal GoodbyeDPI'ye eklenenler:
 - **Şifreli DNS içinde.** Düz DNS sorguları yakalanıp HTTPS üzerinden (Cloudflare, Google, Quad9 ya da AdGuard) çözülüyor. Ayrı bir DNSCrypt ya da DNS programı gerekmiyor, Windows'un DNS ayarına dokunulmuyor. Türk Telekom'da engel sayfasına (195.175.254.2) giden discord.com, roblox.com ve pastebin.com gerçek adreslerine çözülüyor.
 - **Yöntem otomatik seçiliyor.** Hangi DPI hilesinin çalıştığı ISS'ye göre değişiyor. Panel yöntemleri sırayla dener ve DPI ile engellenen 8 adresi (Discord sitesi ve uygulama adresleri, Roblox, Wattpad, Pastebin) açan ilkini seçer. Türk Telekom'da ölçüldü: TTL tabanlı yöntemler (`-5`) 8 adresin 8'ini açtı, sahte paket yöntemleri (`-6` … `-9`) her denemede farklı olarak 3–7'sini.
 - **Bankaları bozmuyor.** Orijinal GoodbyeDPI ilk HTTPS paketini 2. bayttan bölüyor; bu TLS başlığını ortadan kesiyor ve bazı sunucular bağlantıyı sıfırlıyor (`ERR_CONNECTION_RESET`). Ölçüldü: İş Bankası'nın beş adresi (`www`, `gorsel`, `maxiweb`, `appconnect`, `connect-cdn`) `-5`, `-5 --set-ttl 5` ve `-9` ile her denemede kopuyordu. Bu sürüm paketi site adının hemen önünden bölüyor (`--frag-by-sni`); site adı pakette yoksa TLS başlığını hiç kesmiyor. Panel testinde engelli adreslerin yanında İş Bankası ve e-Devlet de var: onları bozan yöntem seçilmiyor.
+- **Ara sıra kopan bağlantılar için iki TLS kaydı.** Bazı ağlarda DPI, bölünen paketi birleştirip site adını yine okuyabiliyor: Discord açılıyor ama mesaj gönderirken kopuyor. Bu sürüm engelli sitelerin ilk paketini iki ayrı TLS kaydı olarak gönderiyor. Art arda bağlantıyla ölçüldü: `discord.com` ve `wattpad.com` 73/73 açıldı, aynı ağda eski yolla 23/63. Bazı siteler (e-Devlet, bankalar) bunu kabul etmediği için yalnızca gerekenlere uygulanıyor: Discord, Wattpad, Roblox, Pastebin ve bağlantısı art arda kesildiği görülen siteler. Öğrenilen siteler yalnızca bellekte tutulur.
 - **Ağ değişince yeniden kontrol.** Başka bir Wi-Fi'ya ya da telefonun hotspot'una geçince panel korumayı sessizce test eder, gerekirse yeni yöntem bulur.
 - **Kurulum ve panel.** Türkçe kurulum sihirbazı, Ayarlar > Uygulamalar'dan kaldırma, Windows açılışında başlama, bildirim alanı simgesi (açıkken renkli, kapalıyken gri), güncelleme kontrolü.
 
@@ -61,12 +62,27 @@ Usage: goodbyedpi.exe [OPTION...]
  --dns-port    <value>    redirect UDP DNS requests to the supplied port (53 by default)
  --dnsv6-addr  <value>    redirect UDPv6 DNS requests to the supplied IPv6 address (experimental)
  --dnsv6-port  <value>    redirect UDPv6 DNS requests to the supplied port (53 by default)
- --dns-verb               print verbose DNS redirection messages
+ --dns-verb               print verbose DNS redirection / DNS-over-HTTPS messages
+ --doh         [list]     resolve every DNS query over HTTPS (built in, nothing to install).
+                          list: comma separated provider names or https:// URLs,
+                          tried in order with automatic failover.
+                          Providers: cloudflare, google, quad9, adguard.
+                          Default (if set): --doh cloudflare,google
+                          Local names (.local, .lan, single label, LAN reverse lookups)
+                          stay on the system DNS server. Enabled when run without options.
+ --no-doh                 disable DNS-over-HTTPS.
  --blacklist   <txtfile>  perform circumvention tricks only to host names and subdomains from
                           supplied text file (HTTP Host/TLS SNI).
                           This option can be supplied multiple times.
  --allow-no-sni           perform circumvention if TLS SNI can't be detected with --blacklist enabled.
  --frag-by-sni            if SNI is detected in TLS packet, fragment the packet right before SNI value.
+                          Without SNI in the packet, never cut the TLS record header (split at 20).
+                          Enabled when run without options.
+                          Also sends the TLS ClientHello in two TLS records to hosts known to need it
+                          (Discord, Wattpad, ...) and to hosts whose connections are reset repeatedly.
+                          Hosts that stop answering because of the tricks are left alone.
+                          Not used together with --blacklist.
+ --no-tls-split           treat all hosts alike, never send the ClientHello in two TLS records.
  --set-ttl     <value>    activate Fake Request Mode and send it with supplied TTL value.
                           DANGEROUS! May break websites in unexpected ways. Use with care (or --blacklist).
  --auto-ttl    [a1-a2-m]  activate Fake Request Mode, automatically detect TTL and decrease
@@ -115,7 +131,9 @@ Modern modesets (more stable, more compatible, faster):
  -6          -f 2 -e 2 --wrong-seq --reverse-frag --max-payload
  -7          -f 2 -e 2 --wrong-chksum --reverse-frag --max-payload
  -8          -f 2 -e 2 --wrong-seq --wrong-chksum --reverse-frag --max-payload
- -9          -f 2 -e 2 --wrong-seq --wrong-chksum --reverse-frag --max-payload -q (this is the default)
+ -9          -f 2 -e 2 --wrong-seq --wrong-chksum --reverse-frag --max-payload -q
+
+ Default without options: -5 -q --frag-by-sni --doh
 
  Note: combination of --wrong-seq and --wrong-chksum generates two different fake packets.
 ```
@@ -148,12 +166,21 @@ How it works:
 * Outgoing plain DNS queries (UDP port 53, any server) are captured and sent as RFC 8484 POST requests; the answer is injected back as if the original DNS server sent it. Browsers, games and Windows itself keep using their usual DNS settings.
 * DNS over TCP port 53 is covered too: Chrome's built-in resolver asks over TCP, and every client retries over TCP after a truncated answer. Those connections are reflected to a local listener inside the engine, which answers them the same way. Windows Firewall must let `goodbyedpi.exe` accept incoming TCP; the panel adds the rule *GoodbyeDPI DNS over TCP* (removed on uninstall). Without it, TCP queries time out and the client falls back to UDP or fails.
 * DoH servers are reached by IP address (`https://1.1.1.1/dns-query`): no DNS lookup is needed for the DoH server itself and the TLS handshake carries no SNI to block. A URL with a host name works too; that name is resolved through the other servers in the list.
-* Servers are checked at startup. Working servers are used first, with automatic failover to the next one. If no server is reachable, DNS is left untouched and GoodbyeDPI keeps running.
-* Answers are cached for their TTL (5 minutes at most), and identical queries arriving at the same time share one HTTPS request.
+* Servers are checked at startup. Working servers are used first, with automatic failover to the next one. While no server is reachable (no network yet, a captive portal, DoH blocked), DNS goes to the system server at once; the servers are checked again in the background and right after a network change, and DNS over HTTPS turns itself back on.
+* Answers are cached for their TTL (5 minutes at most, separately for queries with EDNS or DNSSEC), and identical queries arriving at the same time share one HTTPS request.
 * Local names stay on the system DNS server: single-label names, `.local`, `.lan`, `.home.arpa`, the adapters' DNS suffixes and reverse lookups of private ranges.
 * If every server fails for a query, that query falls back to plain DNS so the connection never stays without DNS.
 
 `--doh` can't be combined with `--dns-addr`; use `--no-doh` to turn it off in the default mode.
+
+## ClientHello in two TLS records
+
+DPI that puts TCP segments back together can still read the SNI of a fragmented ClientHello, at least part of the time. With `--frag-by-sni` GoodbyeDPI therefore sends the ClientHello of selected hosts as two TLS records; the first one holds only 4 bytes, so no SNI.
+
+* The extra record header makes the stream 5 bytes longer. The SYN leaves with a sequence number 5 lower to make room, so only the opening packets of a connection are changed.
+* Not every server accepts it (some Turkish banks and e-Devlet don't). It is used for a built-in list (Discord, Wattpad, Roblox, Pastebin) and for hosts whose connections were reset twice right after the ClientHello. A learned host that doesn't answer to it goes back to the normal way after one try.
+* Servers that stop answering because of fake packets or fragments (e-Devlet does with `-9`) are left alone.
+* What was learned stays in memory only; `--dns-verb` prints it. `--no-tls-split` turns all of this off.
 
 ## GoodbyeDPI Panel
 

@@ -110,7 +110,7 @@ namespace GoodbyeDPI.Panel.Core
         /// <summary>Downloads the setup into an admin-owned folder, verifies its SHA-256, and starts it.</summary>
         public static async Task DownloadAndRunAsync(Release r)
         {
-            string dir = Path.Combine(Installer.Dir, "updates");
+            string dir = UpdatesDir;
             Directory.CreateDirectory(dir);
             string file = Path.Combine(dir, $"GoodbyeDPI-Kurulum-{r.Version.ToString(3)}.exe");
 
@@ -132,17 +132,46 @@ namespace GoodbyeDPI.Panel.Core
             if (string.IsNullOrEmpty(expected) && !string.IsNullOrEmpty(r.ChecksumsUrl))
                 expected = await FetchExpectedSha256Async(r.ChecksumsUrl, SetupAsset);
 
-            if (!string.IsNullOrEmpty(expected))
-            {
-                string actual = Sha256Of(file);
-                if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
-                {
-                    TryDelete(file);
-                    throw new InvalidOperationException("Güncelleme dosyası doğrulanamadı (SHA-256 uyuşmuyor).");
-                }
-            }
+            StartVerified(file, expected, f => Process.Start(new ProcessStartInfo(f) { UseShellExecute = true }));
+        }
 
-            Process.Start(new ProcessStartInfo(file) { UseShellExecute = true });
+        /// <summary>
+        /// Starts the file only when it has the expected SHA-256; without one nothing is run.
+        /// The file stays open, so it can't be changed between the check and the start.
+        /// </summary>
+        internal static void StartVerified(string file, string expected, Action<string> start)
+        {
+            string error = null;
+            if (string.IsNullOrEmpty(expected))
+                error = "Güncelleme doğrulanamadı (SHA-256 bilgisi yok).";
+            else
+            {
+                using (var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (string.Equals(Sha256Of(fs), expected, StringComparison.OrdinalIgnoreCase))
+                    {
+                        start(file);
+                        return;
+                    }
+                }
+                error = "Güncelleme dosyası doğrulanamadı (SHA-256 uyuşmuyor).";
+            }
+            TryDelete(file);
+            throw new InvalidOperationException(error);
+        }
+
+        static string UpdatesDir => Path.Combine(Installer.Dir, "updates");
+
+        /// <summary>Removes setups left over from earlier updates (best effort).</summary>
+        public static void RemoveDownloads() => RemoveFiles(UpdatesDir);
+
+        internal static void RemoveFiles(string dir)
+        {
+            try
+            {
+                foreach (var f in Directory.GetFiles(dir)) TryDelete(f);
+            }
+            catch { /* no folder yet, or not readable */ }
         }
 
         static async Task<string> FetchExpectedSha256Async(string checksumsUrl, string assetName)
@@ -161,10 +190,9 @@ namespace GoodbyeDPI.Panel.Core
             catch { return null; }
         }
 
-        static string Sha256Of(string path)
+        static string Sha256Of(Stream fs)
         {
             using (var sha = SHA256.Create())
-            using (var fs = File.OpenRead(path))
                 return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "");
         }
 

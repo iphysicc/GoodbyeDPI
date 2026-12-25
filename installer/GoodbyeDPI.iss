@@ -55,6 +55,10 @@ Name: "{autoprograms}\GoodbyeDPI"; Filename: "{app}\GoodbyeDPI-Panel.exe"
 Name: "{autodesktop}\GoodbyeDPI"; Filename: "{app}\GoodbyeDPI-Panel.exe"; Tasks: desktopicon
 
 [Run]
+; The engine answers DNS over TCP through a local listener. Add its firewall rule here too: after an
+; update the service starts before the panel is opened, and the panel adds the rule only when it runs.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""GoodbyeDPI DNS over TCP"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""GoodbyeDPI DNS over TCP"" dir=in action=allow protocol=TCP program=""{app}\goodbyedpi.exe"" profile=any"; Flags: runhidden waituntilterminated
 Filename: "{app}\GoodbyeDPI-Panel.exe"; Description: "GoodbyeDPI'yi aç"; Flags: postinstall nowait skipifsilent runascurrentuser
 
 [UninstallRun]

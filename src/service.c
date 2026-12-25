@@ -87,6 +87,12 @@ void service_main(int argc __attribute__((unused)),
 
     // Calling main with saved argc & argv
     ServiceStatus.dwWin32ExitCode = (DWORD)main(service_argc, service_argv);
+    /*
+     * End without reporting a stop after a failure: only then the service
+     * manager takes it for a crash and restarts it.
+     */
+    if (ServiceStatus.dwWin32ExitCode != 0)
+        exit((int)ServiceStatus.dwWin32ExitCode);
     ServiceStatus.dwCurrentState  = SERVICE_STOPPED;
     SetServiceStatus(hStatus, &ServiceStatus);
     return;
@@ -99,6 +105,7 @@ void service_controlhandler(DWORD request)
     {
         case SERVICE_CONTROL_STOP:
         case SERVICE_CONTROL_SHUTDOWN:
+            set_exiting();
             deinit_all();
             ServiceStatus.dwWin32ExitCode = 0;
             ServiceStatus.dwCurrentState  = SERVICE_STOPPED;

@@ -6,3 +6,5 @@ deps/
 dist/
 panel/bin/
 panel/obj/
+tests/panel/bin/
+tests/panel/obj/

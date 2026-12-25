@@ -21,13 +21,16 @@
 #include "blackwhitelist.h"
 #include "fakepackets.h"
 #include "doh.h"
+#include "helloseg.h"
+#include "recsplit.h"
 
 // My mingw installation does not load inet_pton definition for some reason
 WINSOCK_API_LINKAGE INT WSAAPI inet_pton(INT Family, LPCSTR pStringBuf, PVOID pAddr);
 
 #define GOODBYEDPI_VERSION "v0.2.3rc3"
 
-#define die() do { sleep(20); exit(EXIT_FAILURE); } while (0)
+/* Leave the console window open for a while; a service has to fail at once. */
+#define die() do { if (!running_from_service) sleep(20); exit(EXIT_FAILURE); } while (0)
 
 #define MAX_FILTERS 6
 
@@ -84,6 +87,13 @@ WINSOCK_API_LINKAGE INT WSAAPI inet_pton(INT Family, LPCSTR pStringBuf, PVOID pA
          "(tcp.DstPort == 80 or tcp.DstPort == 443) and tcp.Ack and " \
          "(" DIVERT_NO_LOCALNETSv4_DST " or " DIVERT_NO_LOCALNETSv6_DST "))" \
         "))"
+/* TLS record split: opening and closing packets, whatever the options above say. */
+#define FILTER_RECSPLIT \
+        " or (tcp and !impostor and !loopback and (" \
+        "(outbound and tcp.DstPort == 443 and (tcp.Syn or tcp.Rst) and " \
+         "(" DIVERT_NO_LOCALNETSv4_DST " or " DIVERT_NO_LOCALNETSv6_DST ")) or " \
+        "(inbound and tcp.SrcPort == 443 and (tcp.Rst or tcp.Fin) and " \
+         "(" DIVERT_NO_LOCALNETSv4_SRC " or " DIVERT_NO_LOCALNETSv6_SRC "))))"
 #define FILTER_PASSIVE_BLOCK_QUIC "outbound and !impostor and !loopback and udp " \
         "and udp.DstPort == 443 and udp.PayloadLength >= 1200 " \
         "and udp.Payload[0] >= 0xC0 and udp.Payload32[1b] == 0x01"
@@ -140,6 +150,19 @@ WINSOCK_API_LINKAGE INT WSAAPI inet_pton(INT Family, LPCSTR pStringBuf, PVOID pA
              ttl_of_fake_packet, do_wrong_chksum, do_wrong_seq); \
 } while (0)
 
+#define HELLOSEG_FLOW() \
+    helloseg_flow(&hello_flow, packet_v6, \
+                  packet_v6 ? (void*)ppIpV6Hdr->SrcAddr : (void*)&ppIpHdr->SrcAddr, \
+                  packet_v6 ? (void*)ppIpV6Hdr->DstAddr : (void*)&ppIpHdr->DstAddr, \
+                  ppTcpHdr->SrcPort, ppTcpHdr->DstPort)
+
+/* The same connection seen from an inbound packet. */
+#define HELLOSEG_FLOW_IN() \
+    helloseg_flow(&hello_flow, packet_v6, \
+                  packet_v6 ? (void*)ppIpV6Hdr->DstAddr : (void*)&ppIpHdr->DstAddr, \
+                  packet_v6 ? (void*)ppIpV6Hdr->SrcAddr : (void*)&ppIpHdr->SrcAddr, \
+                  ppTcpHdr->DstPort, ppTcpHdr->SrcPort)
+
 enum ERROR_CODE{
     ERROR_DEFAULT = 1,
     ERROR_PORT_BOUNDS,
@@ -155,7 +178,7 @@ enum ERROR_CODE{
 };
 
 static int running_from_service = 0;
-static int exiting = 0;
+static volatile int exiting = 0;
 static HANDLE filters[MAX_FILTERS];
 static int filter_num = 0;
 static const char http10_redirect_302[] = "HTTP/1.0 302 ";
@@ -187,6 +210,7 @@ static struct option long_options[] = {
     {"blacklist",   required_argument, 0,  'b' },
     {"allow-no-sni",no_argument,       0,  ']' },
     {"frag-by-sni", no_argument,       0,  '>' },
+    {"no-tls-split",no_argument,       0,  '<' },
     {"ip-id",       required_argument, 0,  'i' },
     {"set-ttl",     required_argument, 0,  '$' },
     {"min-ttl",     required_argument, 0,  '[' },
@@ -226,6 +250,15 @@ static void add_filter_str(int proto, int port) {
 
     filter_string = new_filter;
     free(current_filter);
+}
+
+static void add_recsplit_str(void) {
+    char *newstr = malloc(strlen(filter_string) + strlen(FILTER_RECSPLIT) + 1);
+
+    strcpy(newstr, filter_string);
+    strcat(newstr, FILTER_RECSPLIT);
+    free(filter_string);
+    filter_string = newstr;
 }
 
 static void add_ip_id_str(int id) {
@@ -326,7 +359,7 @@ static HANDLE init(char *filter, UINT64 flags) {
                   FORMAT_MESSAGE_IGNORE_INSERTS,
                   NULL, errorcode, MAKELANGID(LANG_ENGLISH, SUBLANG_DEFAULT),
                   (LPTSTR)&errormessage, 0, NULL);
-    printf("Error opening filter: %d %s\n", errorcode, errormessage);
+    printf("Error opening filter: %lu %s\n", errorcode, errormessage);
     LocalFree(errormessage);
     if (errorcode == 2)
         printf("The driver files WinDivert32.sys or WinDivert64.sys were not found.\n");
@@ -371,6 +404,10 @@ void deinit_all() {
     for (int i = 0; i < filter_num; i++) {
         deinit(filters[i]);
     }
+}
+
+void set_exiting(void) {
+    exiting = 1;
 }
 
 static void sigint_handler(int sig __attribute__((unused))) {
@@ -456,7 +493,7 @@ static int extract_sni(const char *pktdata, unsigned int pktlen,
             */
             d[ptr+3] - d[ptr+5] == 2 && d[ptr+5] - d[ptr+8] == 3)
             {
-                if (ptr + 8 + d[ptr+8] > pktlen) {
+                if (ptr + 9 + d[ptr+8] > pktlen) {
                     return FALSE;
                 }
                 hnaddr = &d[ptr+9];
@@ -585,6 +622,84 @@ static void send_native_fragment(HANDLE w_filter, WINDIVERT_ADDRESS addr,
     //printf("Sent native fragment of %d size (step%d)\n", packetLen, step);
 }
 
+/* Sends the ClientHello as two TLS records, see recsplit.h. seq is the number of the
+ * first packet; the rest keeps its own. */
+static void send_split_hello(HANDLE w_filter, WINDIVERT_ADDRESS addr,
+                             char *packet, UINT packetLen, char *data, UINT dataLen,
+                             PWINDIVERT_IPHDR ip, PWINDIVERT_IPV6HDR ip6,
+                             PWINDIVERT_TCPHDR tcp, uint32_t seq)
+{
+    char first[256];
+    UINT hdr = (UINT)(data - packet);
+    uint32_t own = ntohl(tcp->SeqNum);
+    UINT16 ip_len = ip ? ntohs(ip->Length) : ntohs(ip6->Length);
+    UINT16 psh = tcp->Psh, fin = tcp->Fin;
+
+    if (hdr + RECSPLIT_HEAD > sizeof(first))
+        return;                      /* no such TCP/IP headers for a ClientHello */
+
+    tcp->SeqNum = htonl(seq);
+    tcp->Psh = tcp->Fin = 0;
+    ip_len = (UINT16)(ip_len - dataLen + RECSPLIT_HEAD);
+    if (ip)
+        ip->Length = htons(ip_len);
+    else
+        ip6->Length = htons(ip_len);
+    memcpy(first, packet, hdr);
+    recsplit_head((unsigned char *)data, (unsigned char *)first + hdr);
+
+    tcp->SeqNum = htonl(own + RECSPLIT_CUT);
+    tcp->Psh = psh & 1;
+    tcp->Fin = fin & 1;
+    ip_len = (UINT16)(ip_len - RECSPLIT_HEAD + dataLen - RECSPLIT_CUT);
+    if (ip)
+        ip->Length = htons(ip_len);
+    else
+        ip6->Length = htons(ip_len);
+    memmove(data, data + RECSPLIT_CUT, dataLen - RECSPLIT_CUT);
+
+    addr.IPChecksum = addr.TCPChecksum = 0;
+    WinDivertHelperCalcChecksums(first, hdr + RECSPLIT_HEAD, &addr, 0);
+    WinDivertSend(w_filter, first, hdr + RECSPLIT_HEAD, NULL, &addr);
+    WinDivertHelperCalcChecksums(packet, packetLen - RECSPLIT_CUT, &addr, 0);
+    WinDivertSend(w_filter, packet, packetLen - RECSPLIT_CUT, NULL, &addr);
+}
+
+/* Answers an outbound packet with a reset, as if the server had sent it. */
+static void send_reset_back(HANDLE w_filter, WINDIVERT_ADDRESS addr,
+                            char *packet, UINT dataLen,
+                            PWINDIVERT_IPHDR ip, PWINDIVERT_IPV6HDR ip6, PWINDIVERT_TCPHDR tcp)
+{
+    UINT len = (UINT)((char *)tcp - packet) + sizeof(*tcp);
+    uint32_t seq = tcp->SeqNum, a[4];
+    UINT16 port = tcp->SrcPort;
+
+    tcp->SrcPort = tcp->DstPort;
+    tcp->DstPort = port;
+    tcp->SeqNum = tcp->AckNum;
+    tcp->AckNum = htonl(ntohl(seq) + dataLen);
+    tcp->HdrLength = sizeof(*tcp) / 4;
+    tcp->Syn = tcp->Fin = tcp->Psh = tcp->Urg = 0;
+    tcp->Rst = tcp->Ack = 1;
+    tcp->Window = 0;
+    if (ip) {
+        a[0] = ip->SrcAddr;
+        ip->SrcAddr = ip->DstAddr;
+        ip->DstAddr = a[0];
+        ip->Length = htons((UINT16)len);
+    }
+    else {
+        memcpy(a, ip6->SrcAddr, sizeof(a));
+        memcpy(ip6->SrcAddr, ip6->DstAddr, sizeof(a));
+        memcpy(ip6->DstAddr, a, sizeof(a));
+        ip6->Length = htons((UINT16)(len - sizeof(*ip6)));
+    }
+    addr.Outbound = 0;
+    addr.IPChecksum = addr.TCPChecksum = 0;
+    WinDivertHelperCalcChecksums(packet, len, &addr, 0);
+    WinDivertSend(w_filter, packet, len, NULL, &addr);
+}
+
 int main(int argc, char *argv[]) {
     static enum packet_type_e {
         unknown,
@@ -608,6 +723,7 @@ int main(int argc, char *argv[]) {
     PWINDIVERT_UDPHDR ppUdpHdr;
     conntrack_info_t dns_conn_info;
     tcp_conntrack_info_t tcp_conn_info;
+    helloseg_flow_t hello_flow;
 
     int do_passivedpi = 0, do_block_quic = 0,
         do_fragment_http = 0,
@@ -621,6 +737,7 @@ int main(int argc, char *argv[]) {
         do_dns_verb = 0, do_tcp_verb = 0, do_blacklist = 0,
         do_allow_no_sni = 0,
         do_fragment_by_sni = 0,
+        do_tls_split = 1, leave_alone = 0,
         do_fake_packet = 0,
         do_auto_ttl = 0,
         do_wrong_chksum = 0,
@@ -910,6 +1027,9 @@ int main(int argc, char *argv[]) {
             case '>': // --frag-by-sni
                 do_fragment_by_sni = 1;
                 break;
+            case '<': // --no-tls-split
+                do_tls_split = 0;
+                break;
             case '$': // --set-ttl
                 do_auto_ttl = auto_ttl_1 = auto_ttl_2 = auto_ttl_max = 0;
                 do_fake_packet = 1;
@@ -1042,6 +1162,11 @@ int main(int argc, char *argv[]) {
                 " --frag-by-sni            if SNI is detected in TLS packet, fragment the packet right before SNI value.\n"
                 "                          Without SNI in the packet, never cut the TLS record header (split at 20).\n"
                 "                          Enabled when run without options.\n"
+                "                          Also sends the TLS ClientHello in two TLS records to hosts known to need it\n"
+                "                          (Discord, Wattpad, ...) and to hosts whose connections are reset repeatedly.\n"
+                "                          Hosts that stop answering because of the tricks are left alone.\n"
+                "                          Not used together with --blacklist.\n"
+                " --no-tls-split           treat all hosts alike, never send the ClientHello in two TLS records.\n"
                 " --set-ttl     <value>    activate Fake Request Mode and send it with supplied TTL value.\n"
                 "                          DANGEROUS! May break websites in unexpected ways. Use with care (or --blacklist).\n"
                 " --auto-ttl    [a1-a2-m]  activate Fake Request Mode, automatically detect TTL and decrease\n"
@@ -1099,7 +1224,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (do_doh && (do_dnsv4_redirect || do_dnsv6_redirect)) {
-        puts("--doh can't be combined with --dns-addr / --dnsv6-addr:\n"
+        puts("Error: --doh can't be combined with --dns-addr / --dnsv6-addr:\n"
              "DNS-over-HTTPS already replaces the DNS server.");
         exit(ERROR_DOH);
     }
@@ -1184,6 +1309,12 @@ int main(int argc, char *argv[]) {
 
     if (max_payload_size)
         add_maxpayloadsize_str(max_payload_size);
+    do_tls_split = do_tls_split && do_fragment_by_sni && do_fragment_https &&
+                   do_native_frag && !do_blacklist;
+    if (do_tls_split) {
+        add_recsplit_str();
+        recsplit_enable(do_tcp_verb);
+    }
     finalize_filter_strings();
     puts("\nOpening filter");
     filter_num = 0;
@@ -1254,6 +1385,7 @@ int main(int argc, char *argv[]) {
             should_reinject = 1;
             should_recalc_checksum = 0;
             sni_ok = 0;
+            leave_alone = 0;
 
             ppIpHdr = (PWINDIVERT_IPHDR)NULL;
             ppIpV6Hdr = (PWINDIVERT_IPV6HDR)NULL;
@@ -1295,6 +1427,40 @@ int main(int argc, char *argv[]) {
             }
 
             debug("packet_type: %d, packet_v4: %d, packet_v6: %d\n", packet_type, packet_v4, packet_v6);
+
+            if (do_tls_split && ppTcpHdr && (packet_v4 || packet_v6) &&
+                (addr.Outbound ? ppTcpHdr->DstPort : ppTcpHdr->SrcPort) == htons(443))
+            {
+                uint32_t seq = ntohl(ppTcpHdr->SeqNum), ack = ntohl(ppTcpHdr->AckNum);
+                int flags = (ppTcpHdr->Syn ? RECSPLIT_SYN : 0) | (ppTcpHdr->Ack ? RECSPLIT_ACK : 0) |
+                            (ppTcpHdr->Fin ? RECSPLIT_FIN : 0) | (ppTcpHdr->Rst ? RECSPLIT_RST : 0);
+                int todo;
+
+                if (addr.Outbound) {
+                    HELLOSEG_FLOW();
+                    todo = recsplit_out(&hello_flow, flags, &seq, ack, packet_data,
+                                        packet_data ? packet_dataLen : 0, GetTickCount64());
+                }
+                else {
+                    HELLOSEG_FLOW_IN();
+                    todo = recsplit_in(&hello_flow, flags, seq, &ack, GetTickCount64());
+                }
+                if (todo == RECSPLIT_HELLO) {
+                    send_split_hello(w_filter, addr, packet, packetLen, packet_data, packet_dataLen,
+                                     ppIpHdr, ppIpV6Hdr, ppTcpHdr, seq);
+                    continue;
+                }
+                if (todo == RECSPLIT_ABORT) {
+                    send_reset_back(w_filter, addr, packet, packet_dataLen,
+                                    ppIpHdr, ppIpV6Hdr, ppTcpHdr);
+                    continue;
+                }
+                if (todo == RECSPLIT_CHANGED) {
+                    ppTcpHdr->SeqNum = htonl(seq);
+                    ppTcpHdr->AckNum = htonl(ack);
+                    should_recalc_checksum = 1;
+                }
+            }
 
             if (packet_type == ipv4_tcp_data || packet_type == ipv6_tcp_data) {
                 //printf("Got parsed packet, len=%d!\n", packet_dataLen);
@@ -1342,14 +1508,25 @@ int main(int argc, char *argv[]) {
                         if (do_blacklist || do_fragment_by_sni) {
                             sni_ok = extract_sni(packet_data, packet_dataLen,
                                         &host_addr, &host_len);
+                            if (do_fragment_by_sni && !sni_ok) {
+                                HELLOSEG_FLOW();
+                                helloseg_first(&hello_flow, ntohl(ppTcpHdr->SeqNum),
+                                               packet_data, packet_dataLen, GetTickCount64());
+                            }
                         }
-                        if (
+                        if (do_tls_split) {
+                            HELLOSEG_FLOW();
+                            leave_alone = recsplit_hello(&hello_flow, ntohl(ppTcpHdr->AckNum),
+                                                         sni_ok ? host_addr : NULL, host_len,
+                                                         GetTickCount64());
+                        }
+                        if (!leave_alone && (
                              (do_blacklist && sni_ok &&
                               blackwhitelist_check_hostname(host_addr, host_len)
                              ) ||
                              (do_blacklist && !sni_ok && do_allow_no_sni) ||
                              (!do_blacklist)
-                           )
+                           ))
                         {
 #ifdef DEBUG
                             char lsni[HOST_MAXLEN + 1] = {0};
@@ -1365,6 +1542,23 @@ int main(int argc, char *argv[]) {
                                 // Signal for native fragmentation code handler
                                 should_recalc_checksum = 1;
                             }
+                        }
+                    }
+                    else if (do_fragment_by_sni && do_native_frag) {
+                        /*
+                         * The SNI of a large ClientHello may be in a later segment:
+                         * split that one right before the SNI too.
+                         */
+                        HELLOSEG_FLOW();
+                        if (helloseg_is_later(&hello_flow, ntohl(ppTcpHdr->SeqNum), GetTickCount64()) &&
+                            extract_sni(packet_data, packet_dataLen, &host_addr, &host_len) &&
+                            (!do_blacklist || blackwhitelist_check_hostname(host_addr, host_len)) &&
+                            !(do_tls_split &&
+                              recsplit_hello(&hello_flow, ntohl(ppTcpHdr->AckNum), host_addr, host_len,
+                                             GetTickCount64())))
+                        {
+                            sni_ok = 1;
+                            should_recalc_checksum = 1;
                         }
                     }
                 }
@@ -1485,7 +1679,7 @@ int main(int argc, char *argv[]) {
                 * modified it in some way.
                 * Handle native fragmentation here, incl. sending the packet.
                 */
-                if (should_reinject && should_recalc_checksum && do_native_frag)
+                if (addr.Outbound && should_reinject && should_recalc_checksum && do_native_frag)
                 {
                     current_fragment_size = 0;
                     if (do_fragment_http && ppTcpHdr->DstPort == htons(80)) {
@@ -1638,10 +1832,13 @@ int main(int argc, char *argv[]) {
             }
         }
         else {
-            // error, ignore
-            if (!exiting)
-                printf("Error receiving packet!\n");
-            break;
+            DWORD err = GetLastError();
+            if (exiting)
+                break;
+            if (err == ERROR_INSUFFICIENT_BUFFER)
+                continue;
+            printf("Error receiving packet! (%lu)\n", err);
+            return EXIT_FAILURE;
         }
     }
 }

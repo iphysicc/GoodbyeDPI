@@ -17,6 +17,8 @@ namespace GoodbyeDPI.Panel.Core
     {
         public const string TaskName = "GoodbyeDPI Panel";
 
+        internal static string TaskFile => Path.Combine(Installer.Dir, "task.xml");
+
         public static void Enable()
         {
             string user = SecurityElement.Escape(WindowsIdentity.GetCurrent().Name);
@@ -42,7 +44,10 @@ namespace GoodbyeDPI.Panel.Core
   </Settings>
   <Actions Context=""Author""><Exec><Command>""{exe}""</Command><Arguments>--tray</Arguments></Exec></Actions>
 </Task>";
-            string file = Path.Combine(Path.GetTempPath(), "goodbyedpi-task.xml");
+            // under Program Files: the user's %TEMP% would let others swap the file before
+            // the elevated schtasks reads it
+            Directory.CreateDirectory(Installer.Dir);
+            string file = TaskFile;
             File.WriteAllText(file, xml, Encoding.Unicode);
             try
             {
@@ -60,7 +65,7 @@ namespace GoodbyeDPI.Panel.Core
         {
             using (var p = new Process
             {
-                StartInfo = new ProcessStartInfo("schtasks.exe", args)
+                StartInfo = new ProcessStartInfo(SystemTools.Path("schtasks.exe"), args)
                 {
                     CreateNoWindow = true,
                     UseShellExecute = false,

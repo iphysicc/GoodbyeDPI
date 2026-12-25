@@ -15,8 +15,8 @@
  * tcp_handle: receives the WinDivert handle for DNS over TCP, or NULL when
  *            only UDP is covered.
  *
- * Returns  1 when the resolver is running,
- *          0 when no DoH server is reachable (plain DNS stays untouched),
+ * Returns  1 when the resolver is running, also when no server is reachable
+ *            yet: plain DNS stays untouched until one is,
  *         -1 on a fatal error (bad arguments, WinDivert failure).
  */
 int doh_start(const char *providers, int verbose, HANDLE *handle, HANDLE *tcp_handle);

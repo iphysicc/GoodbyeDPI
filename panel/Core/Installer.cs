@@ -181,6 +181,32 @@ namespace GoodbyeDPI.Panel.Core
             }
         }
 
+        /// <summary>The method in the service's command line, null when there is none.</summary>
+        public static string ActiveMode()
+        {
+            using (var k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + ServiceName))
+                return ModeFromImagePath(k?.GetValue("ImagePath") as string);
+        }
+
+        /// <summary>Reads the method out of "\"...\goodbyedpi.exe\" method [--doh servers]".</summary>
+        internal static string ModeFromImagePath(string imagePath)
+        {
+            if (string.IsNullOrEmpty(imagePath)) return null;
+            int exe = imagePath.IndexOf("goodbyedpi.exe", StringComparison.OrdinalIgnoreCase);
+            if (exe < 0) return null;
+            string args = imagePath.Substring(exe + "goodbyedpi.exe".Length).TrimStart('"').Trim();
+            int doh = args.IndexOf(" --doh ", StringComparison.Ordinal);
+            if (doh >= 0) args = args.Substring(0, doh).Trim();
+            return Settings.IsKnownMode(args) ? args : null;
+        }
+
+        /// <summary>
+        /// The options with the method the running service really uses, so that
+        /// reconfiguring it doesn't silently change it (e.g. nothing usable was found).
+        /// </summary>
+        public static Settings AsRunning(Settings s) =>
+            new Settings { Mode = (IsRunning() ? ActiveMode() : null) ?? s.Mode, Dns = s.Dns };
+
         /// <summary>Creates the service or updates its command line and start type.</summary>
         public static void Configure(Settings s, bool autostart)
         {
@@ -192,10 +218,15 @@ namespace GoodbyeDPI.Panel.Core
             if (rc != 0)
                 throw new InvalidOperationException($"Servis ayarlanamadı (sc hata {rc}).");
             Sc($"description {ServiceName} \"DPI engellerini aşar, DNS sorgularını HTTPS üzerinden çözer.\"");
-            // restart by itself if it ever crashes
-            Sc($"failure {ServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000");
+            RestartOnCrash(true);
             AllowDnsOverTcp();
         }
+
+        /// <summary>Lets the service manager restart the engine by itself if it ever crashes.</summary>
+        static void RestartOnCrash(bool on) =>
+            Sc(on
+                ? $"failure {ServiceName} reset= 86400 actions= restart/5000/restart/10000/restart/30000"
+                : $"failure {ServiceName} reset= 0 actions= \"\"");
 
         public const string FirewallRule = "GoodbyeDPI DNS over TCP";
 
@@ -207,15 +238,19 @@ namespace GoodbyeDPI.Panel.Core
         /// </summary>
         static void AllowDnsOverTcp()
         {
-            if (Run("netsh.exe", $"advfirewall firewall show rule name=\"{FirewallRule}\"", 10000, out _) == 0)
+            if (Run(SystemTools.Path("netsh.exe"), $"advfirewall firewall show rule name=\"{FirewallRule}\"", 10000, out _) == 0)
                 return;
-            Run("netsh.exe", $"advfirewall firewall add rule name=\"{FirewallRule}\" dir=in action=allow " +
+            Run(SystemTools.Path("netsh.exe"), $"advfirewall firewall add rule name=\"{FirewallRule}\" dir=in action=allow " +
                 $"protocol=TCP program=\"{EngineExe}\" profile=any", 10000, out _);
         }
 
         static void RemoveFirewallRule() =>
-            Run("netsh.exe", $"advfirewall firewall delete rule name=\"{FirewallRule}\"", 10000, out _);
+            Run(SystemTools.Path("netsh.exe"), $"advfirewall firewall delete rule name=\"{FirewallRule}\"", 10000, out _);
 
+        /// <summary>
+        /// Starts the service. Also returns when the engine stops again at once: the caller
+        /// reads why from the log instead of getting a time-out.
+        /// </summary>
         public static void Start()
         {
             using (var s = new ServiceController(ServiceName))
@@ -227,7 +262,14 @@ namespace GoodbyeDPI.Panel.Core
                 if (st == ServiceControllerStatus.StopPending)
                     s.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
                 s.Start();
-                s.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(15));
+                DateTime end = DateTime.Now.AddSeconds(15);
+                do
+                {
+                    s.Refresh();
+                    if (s.Status == ServiceControllerStatus.Running || s.Status == ServiceControllerStatus.Stopped) return;
+                    Thread.Sleep(100);
+                }
+                while (DateTime.Now < end);
             }
         }
 
@@ -239,50 +281,79 @@ namespace GoodbyeDPI.Panel.Core
                 try { st = s.Status; }
                 catch (InvalidOperationException) { return; }
                 if (st == ServiceControllerStatus.Stopped) return;
-                if (st != ServiceControllerStatus.StopPending) s.Stop();
+                if (st != ServiceControllerStatus.StopPending)
+                {
+                    try { s.Stop(); }
+                    catch (InvalidOperationException) { /* it stopped by itself meanwhile */ }
+                }
                 s.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(20));
             }
             FlushDns();
         }
 
-        public static void FlushDns() => Run("ipconfig.exe", "/flushdns", 5000, out _);
+        public static void FlushDns() => Run(SystemTools.Path("ipconfig.exe"), "/flushdns", 5000, out _);
 
         /// <summary>
         /// Applies the options and (re)starts the service, then waits until goodbyedpi
-        /// reports that its filter is active. Returns false if it stopped instead.
+        /// reports that its filter is active. Returns false if it did not get there.
         /// </summary>
         public static bool Restart(Settings s, bool autostart)
         {
             Configure(s, autostart);
             Stop();
+            // an engine that can't start must stay stopped, not come back every few seconds
+            RestartOnCrash(false);
+            // the log is rewritten at every start: what is there now is the previous run's
+            try { File.Delete(LogFile); } catch { }
             DateTime started = DateTime.Now;
             Start();
-            return WaitUntilActive(started, TimeSpan.FromSeconds(10));
+            bool active = WaitUntilActive(started, TimeSpan.FromSeconds(20));
+            if (active) RestartOnCrash(true);
+            return active;
+        }
+
+        const string ActiveLine = "GoodbyeDPI is now running";
+
+        /// <summary>
+        /// Whether the start succeeded; null while it is too early to say.
+        /// <paramref name="log"/> is this run's log, null when there is none.
+        /// </summary>
+        internal static bool? StartResult(string log, bool running, bool timedOut)
+        {
+            if (!running) return false;   // it stopped, whatever happens to it later
+            if (log != null && log.Contains(ActiveLine)) return true;
+            if (!timedOut) return null;
+            return log == null;           // an old engine without a log: trust the service state
         }
 
         static bool WaitUntilActive(DateTime since, TimeSpan timeout)
         {
             DateTime end = DateTime.Now + timeout;
-            while (DateTime.Now < end)
+            string log = null;
+            while (true)
             {
-                if (!IsRunning()) return false;
                 try
                 {
                     var fi = new FileInfo(LogFile);
-                    // the log is rewritten at every start: ignore the previous run's file
+                    // if the old file could not be deleted, its time tells it apart
                     if (fi.Exists && fi.LastWriteTime >= since.AddSeconds(-1))
                     {
-                        string text;
-                        using (var fs = new FileStream(LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                        using (var sr = new StreamReader(fs))
-                            text = sr.ReadToEnd();
-                        if (text.Contains("GoodbyeDPI is now running")) return true;
+                        log = log ?? "";
+                        log = ReadLog();
                     }
                 }
                 catch (IOException) { }
+                bool? result = StartResult(log, IsRunning(), DateTime.Now >= end);
+                if (result != null) return result.Value;
                 Thread.Sleep(200);
             }
-            return IsRunning();   // an old engine without a log: trust the service state
+        }
+
+        static string ReadLog()
+        {
+            using (var fs = new FileStream(LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var sr = new StreamReader(fs))
+                return sr.ReadToEnd();
         }
 
         /// <summary>
@@ -293,12 +364,7 @@ namespace GoodbyeDPI.Panel.Core
         {
             // the service writes goodbyedpi.log; fall back to a foreground run
             string output = null;
-            try
-            {
-                using (var fs = new FileStream(LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (var sr = new StreamReader(fs))
-                    output = sr.ReadToEnd();
-            }
+            try { output = ReadLog(); }
             catch { }
             if (string.IsNullOrWhiteSpace(output) || ErrorLine(output) == null)
                 Run(EngineExe, s.Arguments + " --debug-exit", 12000, out output);
@@ -307,13 +373,13 @@ namespace GoodbyeDPI.Panel.Core
 
         public static string LogFile => Path.Combine(Dir, "goodbyedpi.log");
 
-        static string ErrorLine(string output)
+        internal static string ErrorLine(string output)
         {
             if (string.IsNullOrEmpty(output)) return null;
             var lines = output.Replace("\r", "").Split('\n')
                 .Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
-            int i = lines.FindIndex(l => l.StartsWith("Error", StringComparison.OrdinalIgnoreCase) ||
-                                         l.StartsWith("WARNING: no DNS") || l.StartsWith("DoH:"));
+            int i = lines.FindIndex(l => l.StartsWith("Error", StringComparison.OrdinalIgnoreCase));
+            if (i < 0) i = lines.FindIndex(l => l.StartsWith("DoH:") || l.StartsWith("WARNING: no DNS"));
             if (i < 0) return null;
             return string.Join(" ", lines.Skip(i).Take(3));
         }
@@ -333,13 +399,7 @@ namespace GoodbyeDPI.Panel.Core
                 // the entry in Settings > Apps; it waits for this panel to exit
                 Stop();
                 // start it after this panel has exited, or its exe can't be deleted
-                Process.Start(new ProcessStartInfo("cmd.exe",
-                    $"/c ping 127.0.0.1 -n 3 >nul & \"{SetupUninstaller}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART")
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false,
-                    WindowStyle = ProcessWindowStyle.Hidden,
-                });
+                RunAfterExit($"\"{SetupUninstaller}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART");
                 return;
             }
 
@@ -355,22 +415,31 @@ namespace GoodbyeDPI.Panel.Core
                 try { File.Delete(Path.Combine(Dir, n)); } catch { }
 
             // The panel can't delete itself while it runs: let cmd finish after we exit.
-            Process.Start(new ProcessStartInfo("cmd.exe",
-                $"/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q \"{Dir}\"")
+            RunAfterExit($"rmdir /s /q \"{Dir}\"");
+        }
+
+        /// <summary>A cmd that waits a moment (for this panel to exit) and then runs the command.</summary>
+        internal static ProcessStartInfo AfterExit(string command) =>
+            new ProcessStartInfo(SystemTools.Path("cmd.exe"),
+                // /s strips exactly the outer quotes, the inner ones stay as written
+                $"/s /c \"\"{SystemTools.Path("ping.exe")}\" 127.0.0.1 -n 3 >nul & {command}\"")
             {
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 WindowStyle = ProcessWindowStyle.Hidden,
-            });
-        }
+                // not the install folder: it could not be removed then
+                WorkingDirectory = Environment.SystemDirectory,
+            };
+
+        static void RunAfterExit(string command) => Process.Start(AfterExit(command));
 
         // ---------- helpers ----------
 
-        static int Sc(string args) => Run("sc.exe", args, 20000, out _);
+        static int Sc(string args) => Run(SystemTools.Path("sc.exe"), args, 20000, out _);
 
         static int Run(string exe, string args, int timeoutMs, out string output)
         {
-            var psi = new ProcessStartInfo(exe, args)
+            var psi = new ProcessStartInfo(SystemTools.Rooted(exe), args)
             {
                 CreateNoWindow = true,
                 UseShellExecute = false,

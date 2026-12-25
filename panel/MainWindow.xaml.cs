@@ -27,6 +27,8 @@ namespace GoodbyeDPI.Panel
         readonly DispatcherTimer netTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
         readonly DispatcherTimer updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(12) };
         DateTime lastBackgroundCheck = DateTime.MinValue;
+        int offlineChecks;     // checks in a row that found no internet
+        Task searching;        // the running start or search, restore included
         Updater.Release update;
         CancellationTokenSource searchCts;
 
@@ -43,7 +45,7 @@ namespace GoodbyeDPI.Panel
             // a new network (another Wi-Fi, a hotspot, waking up) may need another method
             netTimer.Tick += async (s, e) => { netTimer.Stop(); await BackgroundCheck(); };
             System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged +=
-                (s, e) => Dispatcher.BeginInvoke(new Action(() => { netTimer.Stop(); netTimer.Start(); }));
+                (s, e) => Dispatcher.BeginInvoke(new Action(() => { offlineChecks = 0; CheckIn(CheckSchedule.Settle); }));
             updateTimer.Tick += async (s, e) => await CheckForUpdate();
             KeyDown += (s, e) => { if (e.Key == Key.Escape && Overlay.Visibility == Visibility.Visible) HideOverlay(); };
 
@@ -60,7 +62,7 @@ namespace GoodbyeDPI.Panel
         {
             if (File.Exists(Installer.LogFile))
             {
-                try { Process.Start(new ProcessStartInfo("notepad.exe", $"\"{Installer.LogFile}\"") { UseShellExecute = true }); }
+                try { Process.Start(new ProcessStartInfo(SystemTools.Path("notepad.exe"), $"\"{Installer.LogFile}\"") { UseShellExecute = true }); }
                 catch { }
                 return;
             }
@@ -78,10 +80,19 @@ namespace GoodbyeDPI.Panel
             Focus();
         }
 
-        void ExitApp()
+        async void ExitApp()
         {
+            if (exiting) return;
             exiting = true;
             timer.Stop();
+            netTimer.Stop();
+            if (searchCts != null)
+            {
+                // let a cancelled search put the service back first
+                Hide();
+                searchCts.Cancel();
+                await Task.WhenAny(searching, Task.Delay(TimeSpan.FromSeconds(60)));
+            }
             tray.Dispose();
             Application.Current.Shutdown();
         }
@@ -102,10 +113,11 @@ namespace GoodbyeDPI.Panel
             StateLine.Text = "GoodbyeDPI bu bilgisayara kuruluyor.";
             bool ok = await RunBusy(MainButton, () =>
             {
+                Updater.RemoveDownloads();
                 Installer.InstallFiles();
                 settings = Installer.LoadSettings();
                 // keep the service pointing at this install, with the saved options
-                Installer.Configure(settings, Installer.Autostart());
+                Installer.Configure(Installer.AsRunning(settings), Installer.Autostart());
                 return Task.CompletedTask;
             });
             if (!ok)
@@ -128,7 +140,7 @@ namespace GoodbyeDPI.Panel
             if (auto) _ = Task.Run(() => { try { Startup.Enable(); } catch { } });
 
             // protection already on (e.g. after logon): make sure it still works here
-            if (Installer.IsRunning()) { netTimer.Stop(); netTimer.Start(); }
+            if (Installer.IsRunning()) CheckIn(CheckSchedule.Settle);
 
             await CheckForUpdate();
             updateTimer.Start();
@@ -140,18 +152,37 @@ namespace GoodbyeDPI.Panel
         /// </summary>
         async Task BackgroundCheck()
         {
-            if (!ready || busy || !Installer.IsRunning()) return;
-            if (DateTime.Now - lastBackgroundCheck < TimeSpan.FromSeconds(60)) return;
+            if (!ready || exiting || !Installer.IsRunning()) return;
+            // a check that can't run now is postponed, not dropped
+            var wait = CheckSchedule.Remaining(DateTime.Now, lastBackgroundCheck);
+            if (busy) wait = CheckSchedule.MinInterval;
+            if (wait > TimeSpan.Zero) { CheckIn(wait); return; }
             lastBackgroundCheck = DateTime.Now;
 
-            var r = await Checker.Run(6);
-            if (busy || !Installer.IsRunning()) return;
-            if (AutoTuner.IsGood(r)) { tray.SetProblem(null); return; }
-            if (!await Checker.InternetWorks()) return;   // offline: the next network change retries
-            if (busy || !Installer.IsRunning()) return;
+            var r = AutoTuner.Forgive(await Checker.Run(6));
+            if (busy) { CheckIn(CheckSchedule.MinInterval); return; }
+            if (!Installer.IsRunning()) return;
+            if (AutoTuner.IsGood(r)) { offlineChecks = 0; tray.SetProblem(null); return; }
+            if (!await Checker.InternetWorks())
+            {
+                // a network change meanwhile has its own, sooner check
+                if (!netTimer.IsEnabled) CheckIn(CheckSchedule.Offline(++offlineChecks));
+                return;
+            }
+            offlineChecks = 0;
+            if (busy) { CheckIn(CheckSchedule.MinInterval); return; }
+            if (exiting || !Installer.IsRunning()) return;
 
             await Connect(search: true);
             Refresh();
+        }
+
+        void CheckIn(TimeSpan delay)
+        {
+            if (exiting) return;
+            netTimer.Stop();
+            netTimer.Interval = delay < TimeSpan.FromSeconds(1) ? TimeSpan.FromSeconds(1) : delay;
+            netTimer.Start();
         }
 
         async Task CheckForUpdate()
@@ -180,9 +211,11 @@ namespace GoodbyeDPI.Panel
             var status = Installer.Status();
             bool running = status == ServiceControllerStatus.Running || status == ServiceControllerStatus.StartPending;
 
-            ModeLine.Text = string.IsNullOrEmpty(settings.Mode)
+            // the method in use; it differs from the saved one when nothing worked well enough
+            string mode = running ? Installer.ActiveMode() ?? settings.Mode : settings.Mode;
+            ModeLine.Text = string.IsNullOrEmpty(mode)
                 ? "Başlatınca otomatik bulunur"
-                : "Bu bağlantıda çalışan: " + settings.Mode;
+                : "Bu bağlantıda çalışan: " + mode;
 
             if (running)
             {
@@ -247,6 +280,7 @@ namespace GoodbyeDPI.Panel
 
         async void MainButton_Click(object sender, RoutedEventArgs e)
         {
+            if (exiting) return;
             if (searchCts != null)
             {
                 searchCts.Cancel();
@@ -280,8 +314,8 @@ namespace GoodbyeDPI.Panel
         /// <summary>Starts protection with a method that works on this connection.</summary>
         async Task Connect(bool search)
         {
+            if (exiting) return;
             bool auto = AutoBox.IsChecked == true;
-            bool wasRunning = Installer.IsRunning();
             var s = settings;
             userStopped = true;
             ShowSearching();
@@ -289,7 +323,7 @@ namespace GoodbyeDPI.Panel
             bool cancelled = false;
             var cts = new CancellationTokenSource();
             searchCts = cts;
-            bool ok = await RunBusy(search ? RetuneButton : null, async () =>
+            var run = RunBusy(search ? RetuneButton : null, async () =>
             {
                 try
                 {
@@ -299,17 +333,17 @@ namespace GoodbyeDPI.Panel
                 }
                 catch (OperationCanceledException)
                 {
-                    cancelled = true;
-                    if (!wasRunning) Installer.Stop();
+                    cancelled = true;   // the tuner has put the service back
                 }
             }, cancellable: true);
+            searching = run;
+            bool ok = await run;
             searchCts = null;
             cts.Dispose();
+            // on again after a cancel or an error: watch for it stopping
+            userStopped = !Installer.IsRunning();
             if (ok && !cancelled && outcome != null)
-            {
                 ShowOutcome(outcome);
-                userStopped = !Installer.IsRunning();
-            }
         }
 
         async void Setting_Changed(object sender, SelectionChangedEventArgs e)
@@ -338,7 +372,7 @@ namespace GoodbyeDPI.Panel
             var s = settings;
             await RunBusy(null, () => Task.Run(() =>
             {
-                Installer.Configure(s, auto);
+                Installer.Configure(Installer.AsRunning(s), auto);
                 // with Windows: the service starts protection, the panel shows its icon
                 if (auto) Startup.Enable(); else Startup.Disable();
             }));

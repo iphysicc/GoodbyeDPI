@@ -61,6 +61,14 @@ namespace GoodbyeDPI.Panel.Core
             return r;
         }
 
+        /// <summary>The sites that don't open right now, whatever the reason.</summary>
+        public static async Task<List<string>> Failing(IEnumerable<string> sites, CancellationToken ct = default)
+        {
+            var results = await Task.WhenAll(sites.Select(s => CheckSite(s, 8, ct)).ToArray());
+            ct.ThrowIfCancellationRequested();
+            return results.Where(x => x.problem != null).Select(x => x.site).ToList();
+        }
+
         /// <summary>True when an unblocked site opens, i.e. the internet itself works.</summary>
         public static async Task<bool> InternetWorks(CancellationToken ct = default)
         {

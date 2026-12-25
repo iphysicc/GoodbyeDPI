@@ -16,7 +16,7 @@
     <RootNamespace>GoodbyeDPI.Panel</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\src\icon.ico</ApplicationIcon>
-    <Version>1.1.2</Version>
+    <Version>1.2.0</Version>
     <Product>GoodbyeDPI Panel</Product>
     <Description>GoodbyeDPI kurulum ve kontrol paneli</Description>
     <DebugType>none</DebugType>
@@ -25,6 +25,10 @@
     <PlatformTarget>AnyCPU</PlatformTarget>
     <Prefer32Bit>false</Prefer32Bit>
   </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="GoodbyeDPI.Panel.Tests" />
+  </ItemGroup>
 
   <ItemGroup>
     <Reference Include="System.ServiceProcess" />
